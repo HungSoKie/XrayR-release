@@ -76,10 +76,10 @@ fi
 install_base() {
     if [[ x"${release}" == x"centos" ]]; then
         yum install epel-release -y
-        yum install wget curl unzip tar crontabs socat -y
+        yum install wget curl unzip tar crontabs socat ca-certificates -y
     else
         apt update -y
-        apt install wget curl unzip tar cron socat -y
+        apt install wget curl unzip tar cron socat ca-certificates -y
     fi
 }
 
@@ -100,101 +100,143 @@ install_acme() {
     curl https://get.acme.sh | sh
 }
 
-install_XrayR() {
-    if [[ -e /usr/local/XrayR/ ]]; then
-        rm /usr/local/XrayR/ -rf
-    fi
+# 新版本全部放在临时目录里准备，出错时删掉临时目录，现有安装保持原样
+install_failed() {
+    echo -e "${red}$1，现有的 XrayR 未做改动${plain}"
+    cd /
+    rm -rf "${staging_dir}"
+    exit 1
+}
 
-    mkdir /usr/local/XrayR/ -p
-	cd /usr/local/XrayR/
+download_file() {
+    wget -q -O "$2" "$1" && [[ -s "$2" ]]
+}
 
-    if  [ $# == 0 ] ;then
-        last_version=$(curl -Ls "https://api.github.com/repos/HungSoKie/XrayR/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-        if [[ ! -n "$last_version" ]]; then
-            echo -e "${red}检测 XrayR 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 XrayR 版本安装${plain}"
-            exit 1
+# 下载程序、服务文件和 geo 数据，并确认新程序能运行
+prepare_XrayR_release() {
+    local version_param="$1"
+    local url=""
+
+    if [[ -z "$version_param" ]]; then
+        last_version=$(curl -fsSL "https://api.github.com/repos/HungSoKie/XrayR/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        if [[ -z "$last_version" ]]; then
+            install_failed "检测 XrayR 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 XrayR 版本安装"
         fi
         echo -e "检测到 XrayR 最新版本：${last_version}，开始安装"
-        wget -q -N --no-check-certificate -O /usr/local/XrayR/XrayR-linux.zip https://github.com/HungSoKie/XrayR/releases/download/${last_version}/XrayR-linux-${arch}.zip
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 XrayR 失败，请确保你的服务器能够下载 Github 的文件${plain}"
-            exit 1
-        fi
     else
-        if [[ $1 == v* ]]; then
-            last_version=$1
-	else
-	    last_version="v"$1
-	fi
-        url="https://github.com/HungSoKie/XrayR/releases/download/${last_version}/XrayR-linux-${arch}.zip"
+        # XrayR 的版本标签不带 v
+        last_version=${version_param#v}
         echo -e "开始安装 XrayR ${last_version}"
-        wget -q -N --no-check-certificate -O /usr/local/XrayR/XrayR-linux.zip ${url}
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 XrayR ${last_version} 失败，请确保此版本存在${plain}"
-            exit 1
-        fi
     fi
 
-    unzip XrayR-linux.zip
-    rm XrayR-linux.zip -f
-    chmod +x XrayR
+    url="https://github.com/HungSoKie/XrayR/releases/download/${last_version}/XrayR-linux-${arch}.zip"
+    download_file "$url" "${staging_dir}/XrayR-linux.zip" ||
+        install_failed "下载 XrayR ${last_version} 失败，请确保此版本存在且服务器能够下载 Github 的文件"
+
+    unzip -oq "${staging_dir}/XrayR-linux.zip" -d "${staging_dir}" || install_failed "解压 XrayR 失败"
+    rm -f "${staging_dir}/XrayR-linux.zip"
+    [[ -s "${staging_dir}/XrayR" ]] || install_failed "安装包里缺少 XrayR"
+    chmod +x "${staging_dir}/XrayR"
+    "${staging_dir}/XrayR" version >/dev/null 2>&1 || install_failed "新下载的 XrayR 无法运行"
+
+    download_file "https://github.com/HungSoKie/XrayR-release/raw/master/XrayR.service" "${staging_dir}/XrayR.service.new" &&
+        grep -q '^\[Service\]' "${staging_dir}/XrayR.service.new" ||
+        install_failed "下载 XrayR.service 失败"
+
+    mkdir -p "${staging_dir}/geo.latest"
+    download_file "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat" "${staging_dir}/geo.latest/geoip.dat" ||
+        install_failed "下载最新 geoip.dat 失败，请确保你的服务器能够访问 Github"
+    download_file "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" "${staging_dir}/geo.latest/geosite.dat" ||
+        install_failed "下载最新 geosite.dat 失败，请确保你的服务器能够访问 Github"
+}
+
+replace_XrayR_directory() {
+    local backup_dir="/usr/local/XrayR.old"
+
+    # mktemp 建出来的目录只有 root 能进
+    chmod 755 "${staging_dir}" || install_failed "设置目录权限失败"
+    if [[ -f /etc/systemd/system/XrayR.service ]]; then
+        systemctl stop XrayR
+    fi
+
+    rm -rf "${backup_dir}"
+    if [[ -e /usr/local/XrayR ]]; then
+        mv /usr/local/XrayR "${backup_dir}" || install_failed "备份旧版本失败"
+    fi
+
+    if ! mv "${staging_dir}" /usr/local/XrayR; then
+        [[ -e "${backup_dir}" ]] && mv "${backup_dir}" /usr/local/XrayR
+        install_failed "替换 XrayR 目录失败"
+    fi
+
+    rm -rf "${backup_dir}"
+}
+
+install_XrayR() {
+    local had_config=false
+    local service_failed=false
+    local default_file=""
+    local status=0
+
+    mkdir -p /usr/local
+    staging_dir=$(mktemp -d /usr/local/XrayR.new.XXXXXX) || {
+        echo -e "${red}创建临时目录失败${plain}"
+        exit 1
+    }
+
+    prepare_XrayR_release "$1"
+    replace_XrayR_directory
+
+    cd /usr/local/XrayR/ || exit 1
     mkdir /etc/XrayR/ -p
-    rm /etc/systemd/system/XrayR.service -f
-    file="https://github.com/HungSoKie/XrayR-release/raw/master/XrayR.service"
-    wget -q -N --no-check-certificate -O /etc/systemd/system/XrayR.service ${file}
-    #cp -f XrayR.service /etc/systemd/system/
+    mv XrayR.service.new /etc/systemd/system/XrayR.service
+    chmod 644 /etc/systemd/system/XrayR.service
+    cp geo.latest/geoip.dat geo.latest/geosite.dat /etc/XrayR/
+    rm -rf geo.latest
     systemctl daemon-reload
-    systemctl stop XrayR
     systemctl enable XrayR
     echo -e "${green}XrayR ${last_version}${plain} 安装完成，已设置开机自启"
-    geoip_url="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-    geosite_url="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-    wget -q -N --no-check-certificate -O /etc/XrayR/geoip.dat "${geoip_url}"
-    if [[ $? -ne 0 ]]; then
-        echo -e "${red}下载最新 geoip.dat 失败，请确保你的服务器能够访问 Github${plain}"
-        exit 1
-    fi
-    wget -q -N --no-check-certificate -O /etc/XrayR/geosite.dat "${geosite_url}"
-    if [[ $? -ne 0 ]]; then
-        echo -e "${red}下载最新 geosite.dat 失败，请确保你的服务器能够访问 Github${plain}"
-        exit 1
+
+    if [[ -f /etc/XrayR/config.yml ]]; then
+        had_config=true
     fi
 
-    if [[ ! -f /etc/XrayR/config.yml ]]; then
-        cp config.yml /etc/XrayR/
+    # 启动前先补齐缺少的默认文件，配置里引用的 JSON 文件要先存在
+    for default_file in config.yml dns.json route.json custom_outbound.json custom_inbound.json rulelist; do
+        if [[ ! -f /etc/XrayR/${default_file} ]]; then
+            cp "${default_file}" /etc/XrayR/
+        fi
+    done
+    chmod 600 /etc/XrayR/config.yml
+
+    if [[ $had_config == false ]]; then
         echo -e ""
         echo -e "全新安装，请先参看教程：https://github.com/XrayR-project/XrayR，配置必要的内容"
     else
         systemctl start XrayR
         sleep 2
-        check_status
+        check_status || status=$?
         echo -e ""
-        if [[ $? == 0 ]]; then
+        if [[ $status == 0 ]]; then
             echo -e "${green}XrayR 重启成功${plain}"
         else
             echo -e "${red}XrayR 可能启动失败，请稍后使用 XrayR log 查看日志信息，若无法启动，则可能更改了配置格式，请前往 wiki 查看：https://github.com/HungSoKie/XrayR/wiki${plain}"
+            service_failed=true
         fi
     fi
 
-    if [[ ! -f /etc/XrayR/dns.json ]]; then
-        cp dns.json /etc/XrayR/
+    # 下载失败时保留原来的管理脚本
+    local manager_file=""
+    manager_file=$(mktemp /tmp/XrayR_manager.XXXXXX)
+    if curl -fsSL https://raw.githubusercontent.com/HungSoKie/XrayR-release/master/XrayR.sh -o "$manager_file" &&
+        head -n 1 "$manager_file" | grep '^#!' >/dev/null; then
+        cp "$manager_file" /usr/bin/XrayR
+        chmod 755 /usr/bin/XrayR
+        ln -sf /usr/bin/XrayR /usr/bin/xrayr # 小写兼容
+    else
+        echo -e "${yellow}管理脚本下载失败，/usr/bin/XrayR 未更新${plain}"
     fi
-    if [[ ! -f /etc/XrayR/route.json ]]; then
-        cp route.json /etc/XrayR/
-    fi
-    if [[ ! -f /etc/XrayR/custom_outbound.json ]]; then
-        cp custom_outbound.json /etc/XrayR/
-    fi
-    if [[ ! -f /etc/XrayR/custom_inbound.json ]]; then
-        cp custom_inbound.json /etc/XrayR/
-    fi
-    if [[ ! -f /etc/XrayR/rulelist ]]; then
-        cp rulelist /etc/XrayR/
-    fi
-    curl -o /usr/bin/XrayR -Ls https://raw.githubusercontent.com/HungSoKie/XrayR-release/master/XrayR.sh
-    chmod +x /usr/bin/XrayR
-    ln -s /usr/bin/XrayR /usr/bin/xrayr # 小写兼容
-    chmod +x /usr/bin/xrayr
+    rm -f "$manager_file"
     cd $cur_dir
     rm -f install.sh
     echo -e ""
@@ -215,6 +257,9 @@ install_XrayR() {
     echo "XrayR uninstall          - 卸载 XrayR"
     echo "XrayR version            - 查看 XrayR 版本"
     echo "------------------------------------------"
+
+    # 调用方靠退出状态判断安装是否成功
+    [[ $service_failed == false ]]
 }
 
 echo -e "${green}开始安装${plain}"
